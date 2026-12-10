@@ -12,7 +12,7 @@ dependencies = [
     "pydantic>=2.14.4",
     "pydantic-settings>=2.16.4",
     "scaleway>=2.12.0",
-    "boto3>=1.44.18",
+    "boto3>=1.44.19",
 ]
 
 [build-system]
