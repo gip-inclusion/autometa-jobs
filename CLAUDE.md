@@ -64,7 +64,7 @@ autometa-jobs/
 │       ├── reconcile.py        # _reconcile_once : rattrape les runs bloqués
 │       ├── scaleway.py         # wrappers async sur le SDK scaleway (Jobs + Secret Manager)
 │       └── routes/
-│           ├── pipelines.py    # /pipelines (POST/GET/PATCH), /pipelines/:id/runs
+│           ├── pipelines.py    # /pipelines (POST/GET/PATCH/DELETE), /pipelines/:id/runs
 │           ├── runs.py         # /runs/:id, /events, /cancel + callbacks worker
 │           └── admin.py        # /admin/tick, POST / (entrées cron)
 │
@@ -163,6 +163,14 @@ curl -fsS -X PATCH "$PIPOMETA_URL/pipelines/$PID" \
   -H "Authorization: Bearer $PIPOMETA_API_KEY" -H "Content-Type: application/json" \
   -d '{"system_prompt": "..."}'      # n'importe quel sous-ensemble de name/system_prompt/config
 ```
+
+### Supprimer un pipeline
+
+```sh
+curl -fsS -X DELETE "$PIPOMETA_URL/pipelines/$PID" -H "Authorization: Bearer $PIPOMETA_API_KEY"
+```
+
+Supprime le pipeline, ses runs et leurs `run_events` dans une seule transaction, et renvoie le pipeline supprimé. 404 s'il n'existe pas (relancer est sans danger), 409 tant qu'un de ses runs n'est pas terminal (l'annuler d'abord). Les artefacts S3 des runs restent dans le bucket.
 
 ### Annuler un run
 
@@ -314,3 +322,9 @@ Quelques arêtes vives qui ont mordu pendant la construction :
 - [`.env.example`](.env.example) — template pour redéploiements
 - [`infra/`](infra/) — scripts de provisionnement
 - [`jobsctl/src/jobsctl/cli.py`](jobsctl/src/jobsctl/cli.py) — CLI opérateur
+
+## Session Ledger
+
+| Date | Type | Summary | Lesson |
+|------|------|---------|--------|
+| 2026-12-10 | feat | `DELETE /pipelines/{id}` : pipeline, runs et run_events supprimés dans une transaction, 404 si absent, 409 si un run n'est pas terminal ; prérequis de `delete-jobs` côté Autometa | Les FK `runs.pipeline_id` et `run_events.run_id` n'ont pas de cascade : supprimer les enfants d'abord. « En cours » = hors de `TERMINAL_STATUSES` (inclut `quota_blocked`). Les tests orchestrateur n'ont ni httpx ni Postgres : `tests/conftest.py` pose les réglages `PIPOMETA_*` lus à l'import ; la suppression a été vérifiée à la main sur un Postgres 16 jetable (schéma par `create_all`, psycopg absent hors image). |

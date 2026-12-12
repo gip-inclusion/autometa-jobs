@@ -1,13 +1,13 @@
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from orchestrator.auth import require_api_key
 from orchestrator.db import get_session
 from orchestrator.dispatch import _dispatch_one
-from orchestrator.models import Pipeline, Run, RunStatus
+from orchestrator.models import TERMINAL_STATUSES, Pipeline, Run, RunEvent, RunStatus
 from orchestrator.schemas import PipelineCreate, PipelineRead, PipelineUpdate, RunRead, RunTrigger
 
 router = APIRouter(prefix="/pipelines", tags=["pipelines"], dependencies=[Depends(require_api_key)])
@@ -52,6 +52,26 @@ async def update_pipeline(
     await session.commit()
     await session.refresh(pipeline)
     return pipeline
+
+
+@router.delete("/{pipeline_id}", response_model=PipelineRead)
+async def delete_pipeline(pipeline_id: UUID, session: AsyncSession = Depends(get_session)) -> PipelineRead:
+    """Delete a pipeline with its runs and their events; refused while a run is not terminal."""
+    pipeline = await session.get(Pipeline, pipeline_id)
+    if pipeline is None:
+        raise HTTPException(404, "pipeline not found")
+    in_progress = await session.scalar(
+        select(Run.id).where(Run.pipeline_id == pipeline_id, Run.status.not_in(TERMINAL_STATUSES)).limit(1)
+    )
+    if in_progress is not None:
+        raise HTTPException(409, "pipeline has a run in progress")
+    deleted = PipelineRead.model_validate(pipeline)
+    runs = select(Run.id).where(Run.pipeline_id == pipeline_id)
+    await session.execute(delete(RunEvent).where(RunEvent.run_id.in_(runs)))
+    await session.execute(delete(Run).where(Run.pipeline_id == pipeline_id))
+    await session.delete(pipeline)
+    await session.commit()
+    return deleted
 
 
 @router.post("/{pipeline_id}/runs", response_model=RunRead, status_code=201)

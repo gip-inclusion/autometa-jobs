@@ -69,7 +69,7 @@ Pour passer des données au run, uploadez d'abord un fichier sur `s3://pipometa/
 
 ### Créer / ajuster des pipelines à la volée
 
-`POST /pipelines` et `PATCH /pipelines/:id` sont accessibles avec la même clé. Un workflow n8n peut donc générer un `system_prompt` (par exemple à partir d'un formulaire) et créer le pipeline avant de le déclencher. À réserver aux cas où le prompt varie vraiment ; sinon, un pipeline stable + `input_uri` est plus simple.
+`POST /pipelines`, `PATCH /pipelines/:id` et `DELETE /pipelines/:id` sont accessibles avec la même clé. Un workflow n8n peut donc générer un `system_prompt` (par exemple à partir d'un formulaire) et créer le pipeline avant de le déclencher. À réserver aux cas où le prompt varie vraiment ; sinon, un pipeline stable + `input_uri` est plus simple.
 
 ## Contraintes à garder en tête
 
