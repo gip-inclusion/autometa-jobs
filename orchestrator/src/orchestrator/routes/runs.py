@@ -143,7 +143,9 @@ async def _authed_run(
     session: AsyncSession,
 ) -> tuple[Run, bytes]:
     body = await request.body()
-    run = await session.get(Run, run_id)
+    # FOR KEY SHARE: callbacks don't block each other, but one racing DELETE /pipelines/{id}
+    # either lands before it or gets a 404, never a broken FK.
+    run = await session.get(Run, run_id, with_for_update={"read": True, "key_share": True})
     if run is None:
         raise HTTPException(404, "run not found")
     verify_run_hmac(x_run_signature, run.hmac_key, str(run.id), x_run_timestamp, body)
