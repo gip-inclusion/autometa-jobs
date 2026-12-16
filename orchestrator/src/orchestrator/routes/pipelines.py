@@ -1,13 +1,13 @@
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from orchestrator.auth import require_api_key
 from orchestrator.db import get_session
 from orchestrator.dispatch import _dispatch_one
-from orchestrator.models import Pipeline, Run, RunStatus
+from orchestrator.models import TERMINAL_STATUSES, Pipeline, Run, RunEvent, RunStatus
 from orchestrator.schemas import PipelineCreate, PipelineRead, PipelineUpdate, RunRead, RunTrigger
 
 router = APIRouter(prefix="/pipelines", tags=["pipelines"], dependencies=[Depends(require_api_key)])
@@ -54,9 +54,32 @@ async def update_pipeline(
     return pipeline
 
 
+@router.delete("/{pipeline_id}", response_model=PipelineRead)
+async def delete_pipeline(pipeline_id: UUID, session: AsyncSession = Depends(get_session)) -> PipelineRead:
+    """Delete a pipeline with its runs and their events; refused while a run is not terminal."""
+    # Locks, held until commit: the pipeline row keeps new runs out (see trigger_run),
+    # the run rows keep late worker callbacks out (see _authed_run).
+    pipeline = await session.get(Pipeline, pipeline_id, with_for_update=True)
+    if pipeline is None:
+        raise HTTPException(404, "pipeline not found")
+    statuses = await session.scalars(
+        select(Run.status).where(Run.pipeline_id == pipeline_id).order_by(Run.id).with_for_update()
+    )
+    if any(status not in TERMINAL_STATUSES for status in statuses):
+        raise HTTPException(409, "pipeline has a run in progress")
+    deleted = PipelineRead.model_validate(pipeline)
+    runs = select(Run.id).where(Run.pipeline_id == pipeline_id)
+    await session.execute(delete(RunEvent).where(RunEvent.run_id.in_(runs)))
+    await session.execute(delete(Run).where(Run.pipeline_id == pipeline_id))
+    await session.delete(pipeline)
+    await session.commit()
+    return deleted
+
+
 @router.post("/{pipeline_id}/runs", response_model=RunRead, status_code=201)
 async def trigger_run(pipeline_id: UUID, body: RunTrigger, session: AsyncSession = Depends(get_session)) -> Run:
-    pipeline = await session.get(Pipeline, pipeline_id)
+    # FOR KEY SHARE, the lock the INSERT takes anyway: wait for a concurrent DELETE, then 404 rather than a broken FK.
+    pipeline = await session.get(Pipeline, pipeline_id, with_for_update={"read": True, "key_share": True})
     if pipeline is None:
         raise HTTPException(404, "pipeline not found")
 

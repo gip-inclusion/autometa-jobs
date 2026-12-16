@@ -64,7 +64,7 @@ autometa-jobs/
 │       ├── reconcile.py        # _reconcile_once : rattrape les runs bloqués
 │       ├── scaleway.py         # wrappers async sur le SDK scaleway (Jobs + Secret Manager)
 │       └── routes/
-│           ├── pipelines.py    # /pipelines (POST/GET/PATCH), /pipelines/:id/runs
+│           ├── pipelines.py    # /pipelines (POST/GET/PATCH/DELETE), /pipelines/:id/runs
 │           ├── runs.py         # /runs/:id, /events, /cancel + callbacks worker
 │           └── admin.py        # /admin/tick, POST / (entrées cron)
 │
@@ -164,13 +164,21 @@ curl -fsS -X PATCH "$PIPOMETA_URL/pipelines/$PID" \
   -d '{"system_prompt": "..."}'      # n'importe quel sous-ensemble de name/system_prompt/config
 ```
 
+### Supprimer un pipeline
+
+```sh
+curl -fsS -X DELETE "$PIPOMETA_URL/pipelines/$PID" -H "Authorization: Bearer $PIPOMETA_API_KEY"
+```
+
+Supprime le pipeline, ses runs et leurs `run_events` dans une seule transaction, et renvoie le pipeline supprimé. 404 s'il n'existe pas (relancer est sans danger), 409 tant qu'un de ses runs n'est pas terminal, `quota_blocked` compris (l'annuler d'abord). La suppression verrouille le pipeline et ses runs : un déclenchement ou un callback worker concurrent passe avant elle, ou reçoit un 404. Les artefacts S3 des runs restent dans le bucket.
+
 ### Annuler un run
 
 ```sh
 curl -fsS -X POST "$PIPOMETA_URL/runs/$RID/cancel" -H "Authorization: Bearer $PIPOMETA_API_KEY"
 ```
 
-L'orchestrateur envoie un SIGTERM via l'API stop de Scaleway ; le handler du worker positionne un flag d'annulation coopérative et sort proprement.
+L'orchestrateur envoie un SIGTERM via l'API stop de Scaleway ; le handler du worker positionne un flag d'annulation coopérative et sort proprement. Si Scaleway refuse le stop, l'orchestrateur lit l'état du job : déjà fini (ou inconnu, 404), le run passe quand même en `cancelled` ; sinon 502.
 
 ### Lire l'artefact
 
@@ -216,7 +224,14 @@ scw container container redeploy $PIPOMETA_CONTAINER_ID region=$PIPOMETA_REGION
 uv run --locked --directory worker --with pytest-mock pytest -q tests   # ou orchestrator
 ```
 
-La CI les lance avant tout build ou déploiement.
+La CI les lance avant tout build ou déploiement. Les tests de concurrence de `DELETE /pipelines/{id}` demandent un vrai Postgres et sont sautés sans `PIPOMETA_TEST_DATABASE_URL` (donc en CI). À lancer si vous touchez aux verrous :
+
+```sh
+docker run -d --rm --name pipometa-test-pg -e POSTGRES_PASSWORD=test -p 127.0.0.1:5394:5432 postgres:16
+PIPOMETA_TEST_DATABASE_URL=postgresql+asyncpg://postgres:test@127.0.0.1:5394/postgres \
+  uv run --locked --directory orchestrator --with pytest-mock pytest -q tests
+docker stop pipometa-test-pg
+```
 
 ### Dépendances (lockfiles)
 
@@ -314,3 +329,10 @@ Quelques arêtes vives qui ont mordu pendant la construction :
 - [`.env.example`](.env.example) — template pour redéploiements
 - [`infra/`](infra/) — scripts de provisionnement
 - [`jobsctl/src/jobsctl/cli.py`](jobsctl/src/jobsctl/cli.py) — CLI opérateur
+
+## Session Ledger
+
+| Date | Type | Summary | Lesson |
+|------|------|---------|--------|
+| 2026-12-10 | feat | `DELETE /pipelines/{id}` : pipeline, runs et run_events supprimés dans une transaction, 404 si absent, 409 si un run n'est pas terminal ; prérequis de `delete-jobs` côté Autometa | Les FK `runs.pipeline_id` et `run_events.run_id` n'ont pas de cascade : supprimer les enfants d'abord. « En cours » = hors de `TERMINAL_STATUSES` (inclut `quota_blocked`). Les tests orchestrateur n'ont ni httpx ni Postgres : `tests/conftest.py` pose les réglages `PIPOMETA_*` lus à l'import ; la suppression a été vérifiée à la main sur un Postgres 16 jetable (schéma par `create_all`, psycopg absent hors image). |
+| 2026-12-16 | fix | Relecture PR #194 : verrous de ligne dans `DELETE /pipelines/{id}`, `POST /pipelines/{id}/runs` et les callbacks worker ; `/cancel` accepte un run dont le job Scaleway est déjà fini | Verrouiller le seul DELETE ne suffit pas : la requête qui attend derrière lui casse ensuite sur la FK (500). Elle doit lire le parent en `FOR KEY SHARE` pour répondre 404. La réponse de Scaleway à un stop sur un job fini n'est pas documentée : lire l'état du job, ne pas deviner le code d'erreur. |
