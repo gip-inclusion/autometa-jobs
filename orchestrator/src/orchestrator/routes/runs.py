@@ -12,6 +12,7 @@ from orchestrator import s3, scaleway
 from orchestrator.auth import require_api_key, verify_run_hmac
 from orchestrator.db import get_session
 from orchestrator.models import TERMINAL_STATUSES, Run, RunEvent, RunStatus
+from orchestrator.reconcile import SCW_STATE_MAP
 from orchestrator.schemas import EventIn, ResultIn, RunRead
 
 # Bounds for presigned-URL lifetime, in seconds.
@@ -98,6 +99,15 @@ async def get_run_output(
     return Response(content=body, media_type=content_type)
 
 
+async def _job_is_over(job_run_id: str) -> bool:
+    """Whether Scaleway has nothing left to stop: job run in a final state, or unknown to it (404)."""
+    try:
+        job_run = await scaleway.get_job_run(job_run_id)
+    except Exception as e:
+        return getattr(e, "status_code", None) == 404
+    return job_run.get("state") in SCW_STATE_MAP
+
+
 @api_router.post("/{run_id}/cancel", response_model=RunRead)
 async def cancel_run(run_id: UUID, session: AsyncSession = Depends(get_session)) -> Run:
     run = await session.get(Run, run_id)
@@ -109,7 +119,12 @@ async def cancel_run(run_id: UUID, session: AsyncSession = Depends(get_session))
         try:
             await scaleway.stop_job_run(run.scaleway_job_run_id)
         except Exception as e:
-            raise HTTPException(502, f"scaleway stop failed: {e}") from e
+            if not await _job_is_over(run.scaleway_job_run_id):
+                raise HTTPException(502, f"scaleway stop failed: {e}") from e
+            # The job may have ended by delivering its result: that status wins.
+            await session.refresh(run, with_for_update=True)
+            if run.status in TERMINAL_STATUSES:
+                return run
     run.status = RunStatus.cancelled
     run.finished_at = datetime.now(timezone.utc)
     # Keep hmac_key set so the worker's last events (including a final
